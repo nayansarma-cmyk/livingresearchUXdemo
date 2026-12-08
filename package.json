@@ -1,0 +1,9 @@
+{
+  "name": "local-ai-chat",
+  "version": "1.0.0",
+  "description": "Local web chat interface for Ollama with saved chats and non-persistent Quick Chats",
+  "private": true,
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" }
+}
