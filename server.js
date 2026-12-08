@@ -108,6 +108,7 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname === '/api/tags' && req.method === 'GET') return proxy(req, res, '/api/tags', 0);
     if (pathname === '/api/chat' && req.method === 'POST') return proxy(req, res, '/api/chat', MAX_CHAT_REQ_BYTES);
+    if (pathname === '/api/generate' && req.method === 'POST') return proxy(req, res, '/api/generate', MAX_CHAT_REQ_BYTES);
 
     if (STORES[pathname]) {
       const file = STORES[pathname];

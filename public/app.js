@@ -110,10 +110,18 @@ async function api(path, opts) {
   if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `Request failed (${r.status})`);
   return r;
 }
+// Saved data lives on the local server when there is one; on static hosting it falls back to this browser's storage.
+const localKey = path => 'store:' + path;
 async function loadStore(path) {
-  try { const j = await (await api(path)).json(); return Array.isArray(j) ? j : []; } catch { return []; }
+  try { const j = await (await api(path)).json(); return Array.isArray(j) ? j : []; }
+  catch {
+    try { const j = JSON.parse(localStorage.getItem(localKey(path)) || '[]'); return Array.isArray(j) ? j : []; } catch { return []; }
+  }
 }
-const putStore = (path, data) => api(path, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) });
+async function putStore(path, data) {
+  try { await api(path, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) }); }
+  catch { localStorage.setItem(localKey(path), JSON.stringify(data)); }
+}
 
 let persistTimer;
 function persist() {
@@ -137,15 +145,18 @@ async function checkConnection() {
     const prev = sel.value || localStorage.getItem('model');
     sel.replaceChildren(...names.map(n => el('option', { value: n, textContent: n })));
     sel.value = names.includes(prev) ? prev : names[0];
-    connected = true; setStatus(true, 'Ollama connected');
+    connected = true; setStatus(true, 'Ollama connected'); prewarm();
   } catch (e) {
-    connected = false; setStatus(false, e.message.includes('Cannot reach') ? 'Ollama not running' : e.message);
+    connected = false; setStatus(false, /Cannot reach|Request failed|Failed to fetch/.test(e.message) ? 'Ollama not connected' : e.message);
     if (!sel.options.length) sel.replaceChildren(el('option', { textContent: 'No model available' }));
   }
   updateSend();
 }
 function setStatus(ok, text) { $('status').className = 'status ' + (ok ? 'ok' : 'bad'); $('statusText').textContent = text; }
-function updateSend() { $('send').disabled = !abort && !connected; setRefineUi(); }
+function updateSend() {
+  $('send').disabled = !abort && !connected; setRefineUi();
+  $('input').placeholder = connected ? 'Send a message' : 'Chat is unavailable: connect Ollama to send messages';
+}
 
 /* ---------- chat management ---------- */
 function newChat(projectId) {
@@ -363,7 +374,7 @@ async function send(text) {
     const r = await api('/api/chat', {
       method: 'POST', signal: abort.signal, headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: $('model').value, stream: true, messages: sys ? [{ role: 'system', content: sys }, ...history] : history,
-        ...(sys ? { options: { num_ctx: 16384 } } : {}) }),
+        keep_alive: KEEP_ALIVE, options: { num_ctx: NUM_CTX } }),
     });
     const reader = r.body.getReader(), dec = new TextDecoder(); let buf = '';
     for (;;) {
@@ -645,14 +656,17 @@ const REFINE_SYSTEM = [
   '- Keep it as short as the task allows: one to three sentences for most requests.',
   '- Write it as the user speaking to the assistant. Do not answer the request. Do not explain your changes.',
   '- Reply in the same language as the draft.',
+  '- Start with a capital letter and write complete sentences.',
   '- Output ONLY the rewritten prompt, with no quotes, labels or preamble. If the draft is already clear and specific, return it unchanged.',
 ].join('\n');
 const REFINE_TIMEOUT_MS = 90000;
+// One context size and keep-alive for every call: changing either makes Ollama reload the model (10-25 s).
+const NUM_CTX = 16384, KEEP_ALIVE = '30m';
 const clip = (t, n) => (t.length > n ? t.slice(0, n) + ' ...[truncated]' : t);
 
 function conversationContext(c) {
-  return c.messages.filter(m => m.content).slice(-10)
-    .map(m => `${m.role === 'user' ? 'User' : 'Assistant'}: ${clip(m.content, 1500)}`).join('\n\n');
+  return c.messages.filter(m => m.content).slice(-6)
+    .map(m => `${m.role === 'user' ? 'User' : 'Assistant'}: ${clip(m.content, 600)}`).join('\n\n');
 }
 function cleanRewrite(t) {
   t = String(t || '');
@@ -673,12 +687,12 @@ function setRefineUi() {
   b.disabled = refine.busy || !!abort || !connected || !$('input').value.trim();
   $('refineUndo').hidden = refine.undo === null;
 }
-function showSuggestion(text, note) {
-  refine.view = text ? { text } : { note };
+function showSuggestion(text, note, streaming) {
+  refine.view = text ? { text, streaming: !!streaming } : { note };
   $('suggestion').classList.toggle('note', !text);
   $('suggestionTitle').textContent = text ? 'Suggested prompt' : 'Smart Prompting';
   $('suggestionText').textContent = text || note;
-  $('sugAccept').hidden = !text;
+  $('sugAccept').hidden = !text || !!streaming;
   $('suggestion').hidden = false;
   $('input').focus();
 }
@@ -689,6 +703,27 @@ function cancelRefine() {
   refine.busy = false; refine.ctl = null; setRefineUi();
 }
 function resetRefine() { cancelRefine(); hideSuggestion(); refine.undo = null; setRefineUi(); }
+
+// Qwen3 reasons before answering, which costs most of the wait. Starting the reply after an empty
+// think block skips that phase. Other models use the normal chat endpoint.
+function refineRequest(model, user) {
+  const options = { temperature: 0.3, num_ctx: NUM_CTX, num_predict: 200 };
+  if (/qwen3/i.test(model)) {
+    const prompt = `<|im_start|>system\n${REFINE_SYSTEM}<|im_end|>\n<|im_start|>user\n${user}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n`;
+    return { path: '/api/generate', pick: j => j.response, body: { model, prompt, raw: true, stream: true, keep_alive: KEEP_ALIVE, options } };
+  }
+  return { path: '/api/chat', pick: j => j.message && j.message.content,
+    body: { model, stream: true, think: false, keep_alive: KEEP_ALIVE, options, messages: [{ role: 'system', content: REFINE_SYSTEM }, { role: 'user', content: user }] } };
+}
+
+const warmed = new Set();
+function prewarm() {   // load the model into memory ahead of the first request
+  const model = $('model').value;
+  if (!connected || !model || warmed.has(model)) return;
+  warmed.add(model);
+  api('/api/chat', { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model, messages: [], keep_alive: KEEP_ALIVE, options: { num_ctx: NUM_CTX } }) }).catch(() => warmed.delete(model));
+}
 
 async function runRefine() {
   const draft = $('input').value.trim();
@@ -704,16 +739,27 @@ async function runRefine() {
       p ? `Project context: client "${(clientById(p.clientId) || {}).name || 'unknown'}", databases: ${dbs.map(d => d.name).join(', ') || 'none'}.` : '',
       ctx ? `Conversation so far:\n${ctx}` : 'There is no earlier conversation.',
       `Draft to rewrite:\n${draft}`,
-      /qwen3/i.test(model) ? '/no_think' : '',
     ].filter(Boolean).join('\n\n');
-    const r = await api('/api/chat', {
-      method: 'POST', signal: ctl.signal, headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ model, stream: false, think: false, options: { temperature: 0.3, num_ctx: 8192 },
-        messages: [{ role: 'system', content: REFINE_SYSTEM }, { role: 'user', content: user }] }),
-    });
-    const j = await r.json();
+    const req = refineRequest(model, user);
+    const r = await api(req.path, { method: 'POST', signal: ctl.signal, headers: { 'content-type': 'application/json' }, body: JSON.stringify(req.body) });
+    const reader = r.body.getReader(), dec = new TextDecoder();
+    let buf = '', raw = '';
+    for (;;) {
+      const { done, value } = await reader.read(); if (done) break;
+      if (token !== refine.token) return;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1); if (!line) continue;
+        const j = JSON.parse(line);
+        if (j.error) throw new Error(j.error);
+        raw += req.pick(j) || '';
+      }
+      const partial = cleanRewrite(raw);
+      if (partial) showSuggestion(partial, null, true);   // show the rewrite as it is written
+    }
     if (token !== refine.token) return;
-    const out = cleanRewrite(j.message && j.message.content);
+    const out = cleanRewrite(raw);
     if (!out) throw new Error('The model did not return a usable suggestion. Try again.');
     if (out.toLowerCase() === draft.toLowerCase()) showSuggestion(null, 'Your prompt is already clear. No changes suggested.');
     else showSuggestion(out);
@@ -727,7 +773,7 @@ async function runRefine() {
   }
 }
 function acceptSuggestion() {
-  if (!refine.view || !refine.view.text) return;
+  if (!refine.view || !refine.view.text || refine.view.streaming) return;
   const input = $('input');
   refine.undo = input.value;                            // keep the previous wording so Undo can bring it back
   input.value = refine.view.text;
@@ -749,10 +795,10 @@ $('sugAccept').onclick = acceptSuggestion;
 $('sugDismiss').onclick = dismissSuggestion;
 document.addEventListener('keydown', e => {
   if (document.querySelector('dialog[open]')) return;
-  if (e.key === 'Escape' && refine.busy) { e.preventDefault(); e.stopPropagation(); return cancelRefine(); }
+  if (e.key === 'Escape' && refine.busy) { e.preventDefault(); e.stopPropagation(); cancelRefine(); return hideSuggestion(); }
   if (!refine.view) return;
   if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); dismissSuggestion(); }
-  else if (e.key === 'Tab' && !e.shiftKey && refine.view.text && ($('form').contains(document.activeElement) || document.activeElement === document.body)) {
+  else if (e.key === 'Tab' && !e.shiftKey && refine.view.text && !refine.view.streaming && ($('form').contains(document.activeElement) || document.activeElement === document.body)) {
     e.preventDefault(); acceptSuggestion();
   }
 }, true);
@@ -772,7 +818,8 @@ $('input').addEventListener('keydown', e => {
 });
 $('input').addEventListener('input', e => {
   e.target.style.height = 'auto'; e.target.style.height = e.target.scrollHeight + 'px';
-  if (refine.busy) cancelRefine(); else if (refine.view) hideSuggestion();   // the draft changed, so the suggestion is stale
+  if (refine.busy) cancelRefine();
+  if (refine.view) hideSuggestion();   // the draft changed, so the suggestion is stale
   setRefineUi();
 });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && abort && !document.querySelector('dialog[open]')) abort.abort(); });
@@ -780,7 +827,7 @@ $('newChat').onclick = () => newChat();
 $('newQuick').onclick = newQuick;
 $('newProject').onclick = openWizard;
 $('menuBtn').onclick = () => document.body.classList.toggle('nav-open');
-$('model').onchange = e => localStorage.setItem('model', e.target.value);
+$('model').onchange = e => { localStorage.setItem('model', e.target.value); prewarm(); };
 $('status').onclick = checkConnection;
 
 /* ---------- start ---------- */
