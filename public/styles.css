@@ -300,3 +300,13 @@ kbd { font: 600 11px var(--mono); border: 1px solid var(--ai-line); border-botto
 .rag { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); white-space: nowrap; }
 .rag.bad { color: var(--danger); }
 .rag .btn { padding: 1px 8px; font-size: 12px; border-color: var(--line-strong); }
+
+/* Database bar and add-database dialog */
+.db-label { font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.db-meta { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+.db-select { background: var(--bg); border: 1px solid var(--line-strong); border-radius: var(--radius); padding: 3px 8px; max-width: 240px; font-weight: 600; }
+.empty .lead { margin: 0 0 6px; }
+.empty .fine { margin: 0; font-size: 13px; }
+.link-result { margin-top: 14px; padding: 10px 12px; border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--brand-tint); font-size: 13px; }
+.link-result b { color: var(--text); }
+.link-result code { display: block; margin-top: 6px; padding: 6px 8px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; max-height: 90px; overflow-y: auto; }

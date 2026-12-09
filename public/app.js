@@ -3,34 +3,22 @@
 const $ = id => document.getElementById(id);
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2));
 const svg = d => `<svg viewBox="0 0 24 24" aria-hidden="true">${d}</svg>`;
-const ICON = {
-  del: svg('<path d="M6 6l12 12M18 6L6 18"/>'),
-  plus: svg('<path d="M12 5v14M5 12h14"/>'),
-  chev: '<svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>',
-  db: svg('<ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/>'),
-  folder: svg('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'),
-};
-const SAMPLE = window.SAMPLE;
-let customClients = [];      // added by the user, persisted (data/clients.json)
-let customDatabases = [];    // added by the user, persisted (data/databases.json)
-const allClients = () => [...customClients, ...SAMPLE.clients];
-const allDatabases = () => [...SAMPLE.databases, ...customDatabases];
-const clientById = id => allClients().find(c => c.id === id);
-const dbById = id => allDatabases().find(d => d.id === id);
-const projectDbs = p => (p.dbIds || []).map(dbById).filter(Boolean);
+const ICON = { del: svg('<path d="M6 6l12 12M18 6L6 18"/>') };
+const BUILTIN = window.DATABASE;           // the database that ships with the app
+let customDatabases = [];                  // databases added from a link (persisted: data/databases.json)
+const databases = () => [BUILTIN, ...customDatabases];
+const dbOf = c => databases().find(d => d.id === (c && c.dbId)) || BUILTIN;
+const activeDb = () => dbOf(current);
+const GENERIC_STARTERS = [
+  { title: 'Describe the data', prompt: 'Describe the data in this database: which fields exist and what each record appears to represent.' },
+  { title: 'Key figures', prompt: 'Give me the key summary figures from the records you can see, in a short table.' },
+  { title: 'Top and bottom', prompt: 'What are the most and least notable records, and why?' },
+  { title: 'Anything unusual', prompt: 'Point out anything unusual or inconsistent in the records.' },
+];
 const todayIso = () => new Date().toISOString().slice(0, 10);
-const fmtDate = iso => new Date(iso + 'T00:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
 const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; };
 
-const STARTERS = [
-  { title: 'Summarise', prompt: 'Summarise the key points of a project status update in three bullet points.' },
-  { title: 'Draft an email', prompt: 'Draft a short, professional email asking a colleague for a meeting next week.' },
-  { title: 'Explain a concept', prompt: 'Explain what an API gateway is, with a simple analogy and a short example.' },
-  { title: 'Write code', prompt: 'Write a Python function that removes duplicates from a list while keeping the order.' },
-];
-
-let projects = [];       // persisted by the server (data/projects.json)
-let saved = [];          // persisted by the server (data/chats.json); chats may carry a projectId
+let saved = [];          // persisted by the server (data/chats.json)
 let quick = [];          // held in memory only; never written anywhere
 let current = null;
 let abort = null;
@@ -38,7 +26,6 @@ let connected = false;
 const pending = new WeakSet();   // assistant messages still streaming
 const refine = { busy: false, ctl: null, token: 0, view: null, undo: null };   // AI Smart Prompting state
 const isQuick = c => quick.includes(c);
-const projectOf = c => projects.find(p => p.id === c.projectId);
 
 /* ---------- markdown (safe: input is HTML-escaped first) ---------- */
 function esc(s) { return s.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c])); }
@@ -105,8 +92,12 @@ function fmt(text) {
 
 
 /* ---------- API ---------- */
+// On the local server, /api/* is proxied to Ollama. On static hosting (Vercel) the page talks straight to the
+// visitor's own Ollama (default http://localhost:11434), which must allow this site via OLLAMA_ORIGINS.
+const HOSTED = !/^(localhost|127\.0\.0\.1)$/.test(location.hostname);
+const ollamaBase = () => (HOSTED ? (localStorage.getItem('ollamaUrl') || 'http://localhost:11434') : '');
 async function api(path, opts) {
-  const r = await fetch(path, opts);
+  const r = await fetch(path.startsWith('/api/') ? ollamaBase() + path : path, opts);
   if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `Request failed (${r.status})`);
   return r;
 }
@@ -127,12 +118,8 @@ let persistTimer;
 function persist() {
   clearTimeout(persistTimer);
   persistTimer = setTimeout(() => {
-    Promise.all([
-      putStore('/chats', saved.filter(c => c.messages.length)),
-      putStore('/projects', projects),
-      putStore('/clients', customClients),
-      putStore('/databases', customDatabases),
-    ]).catch(() => setStatus(connected, 'Could not save'));
+    Promise.all([putStore('/chats', saved.filter(c => c.messages.length)), putStore('/databases', customDatabases)])
+      .catch(() => setStatus(connected, 'Could not save'));
   }, 150);
 }
 
@@ -148,8 +135,8 @@ async function checkConnection() {
     sel.replaceChildren(...names.map(n => el('option', { value: n, textContent: n })));
     sel.value = names.includes(prev) ? prev : names[0];
     connected = true; setStatus(true, 'Ollama connected'); prewarm();
-    const lp = current && projectOf(current), ld = lp && projectDbs(lp).find(x => x.live);
-    if (ld && !rag.jobs.has(ld.id) && !rag.loaded.has(ld.id)) refreshRag(ld);
+    const ad = activeDb();
+    if (!rag.jobs.has(ad.id) && !rag.loaded.has(ad.id)) refreshRag(ad);
   } catch (e) {
     connected = false; setStatus(false, /Cannot reach|Request failed|Failed to fetch/.test(e.message) ? 'Ollama not connected' : e.message);
     if (!sel.options.length) sel.replaceChildren(el('option', { textContent: 'No model available' }));
@@ -159,21 +146,14 @@ async function checkConnection() {
 function setStatus(ok, text) { $('status').className = 'status ' + (ok ? 'ok' : 'bad'); $('statusText').textContent = text; }
 function updateSend() {
   $('send').disabled = !abort && !connected; setRefineUi();
-  $('input').placeholder = connected ? 'Send a message' : 'Chat is unavailable: connect Ollama to send messages';
+  $('input').placeholder = connected ? 'Ask about a Disney character, film, show or game' : 'Chat is unavailable: connect Ollama to send messages';
 }
 
 /* ---------- chat management ---------- */
-function newChat(projectId) {
-  const c = { id: uid(), title: 'New chat', messages: [] };
-  if (projectId) c.projectId = projectId;
-  saved.unshift(c); open(c);
-}
-function newQuick() {
-  // A Quick Chat started from inside a project queries the same database, but is still never saved.
-  const c = { id: uid(), title: 'New Quick Chat', messages: [] };
-  if (current && current.projectId && projectOf(current)) c.projectId = current.projectId;
-  quick.unshift(c); open(c);
-}
+// A new chat queries the database that is currently selected (or the one passed in).
+const newDbId = id => id || (current && current.dbId) || BUILTIN.id;
+function newChat(dbId) { const c = { id: uid(), dbId: newDbId(dbId), title: 'New chat', messages: [] }; saved.unshift(c); open(c); }
+function newQuick() { const c = { id: uid(), dbId: newDbId(), title: 'New Quick Chat', messages: [] }; quick.unshift(c); open(c); }
 function open(c) { resetRefine(); current = c; document.body.classList.remove('nav-open'); render(); $('input').focus(); }
 function fallbackOpen() {
   current = null;
@@ -186,22 +166,11 @@ function removeChat(c) {
   if (isQuick(c)) quick = quick.filter(x => x !== c); else { saved = saved.filter(x => x !== c); persist(); }
   if (current === c) fallbackOpen(); else render();
 }
-function removeProject(p) {
-  const n = saved.filter(c => c.projectId === p.id && c.messages.length).length;
-  if (!confirm(`Delete project "${p.name}"${n ? ` and its ${n} saved chat${n > 1 ? 's' : ''}` : ''}? This cannot be undone.`)) return;
-  projects = projects.filter(x => x !== p);
-  saved = saved.filter(c => c.projectId !== p.id);
-  quick = quick.filter(c => c.projectId !== p.id);
-  persist();
-  if (!current || current.projectId === p.id) fallbackOpen(); else render();
-}
-
 /* ---------- sidebar ---------- */
 function chatRow(c, temp) {
   const row = el('div', { className: 'item' + (temp ? ' temp' : '') + (c === current ? ' active' : '') });
   row.setAttribute('role', 'listitem');
-  const p = projectOf(c);
-  const openBtn = el('button', { type: 'button', className: 'item-open', textContent: c.title, title: p && temp ? `${c.title} (${p.name})` : c.title });
+  const openBtn = el('button', { type: 'button', className: 'item-open', textContent: c.title, title: c.title });
   openBtn.onclick = () => open(c);
   const del = el('button', { type: 'button', className: 'item-del', innerHTML: ICON.del });
   del.setAttribute('aria-label', `Delete ${c.title}`);
@@ -215,68 +184,24 @@ function renderChatList(box, arr, temp, emptyText) {
   if (!shown.length) { box.append(el('div', { className: 'list-empty', textContent: emptyText })); return; }
   shown.forEach(c => box.append(chatRow(c, temp)));
 }
-function renderProjects() {
-  const box = $('projectList'); box.replaceChildren();
-  if (!projects.length) { box.append(el('div', { className: 'list-empty', textContent: 'No projects yet' })); return; }
-  projects.forEach(p => {
-    const client = clientById(p.clientId), dbs = projectDbs(p);
-    const group = el('div', { className: 'project' + (p.collapsed && !(current && current.projectId === p.id) ? ' collapsed' : '') });
-    const toggle = el('button', { type: 'button', className: 'project-toggle' });
-    toggle.innerHTML = ICON.chev + ICON.folder;
-    const label = el('span', {}, el('span', { className: 'project-name', textContent: p.name }),
-      el('span', { className: 'project-sub', textContent: `${client ? client.name : 'Unknown client'} / ${dbs.length === 1 ? dbs[0].name : dbs.length + ' databases'}` }));
-    toggle.append(label);
-    toggle.setAttribute('aria-expanded', String(!group.classList.contains('collapsed')));
-    toggle.onclick = () => { p.collapsed = !group.classList.contains('collapsed'); persist(); renderProjects(); };
-    const add = el('button', { type: 'button', className: 'icon-btn', innerHTML: ICON.plus, title: 'New chat in this project' });
-    add.setAttribute('aria-label', `New chat in ${p.name}`);
-    add.onclick = () => { p.collapsed = false; newChat(p.id); };
-    const addDb = el('button', { type: 'button', className: 'icon-btn', innerHTML: ICON.db, title: 'Add a database to this project' });
-    addDb.setAttribute('aria-label', `Add a database to ${p.name}`);
-    addDb.onclick = () => openAddDb(p);
-    const del = el('button', { type: 'button', className: 'icon-btn danger', innerHTML: ICON.del, title: 'Delete project' });
-    del.setAttribute('aria-label', `Delete project ${p.name}`);
-    del.onclick = () => removeProject(p);
-    group.append(el('div', { className: 'project-head' }, toggle, add, addDb, del));
-    const chats = el('div', { className: 'project-chats', role: 'list' });
-    const mine = [...saved.filter(c => c.projectId === p.id), ...quick.filter(c => c.projectId === p.id)]
-      .filter(c => c.messages.length || c === current);
-    mine.forEach(c => chats.append(chatRow(c, isQuick(c))));
-    if (!mine.length) chats.append(el('div', { className: 'list-empty', textContent: 'No chats yet' }));
-    group.append(chats);
-    box.append(group);
-  });
-}
-
 /* ---------- main view ---------- */
 function render() {
-  renderProjects();
-  renderChatList($('chatList'), saved.filter(c => !projectOf(c)), false, 'No chats');
+  const DB = activeDb();
+  renderChatList($('chatList'), saved, false, 'No saved chats yet');
   renderChatList($('quickList'), quick, true, 'No Quick Chats');
   $('title').textContent = current.title;
   $('badge').hidden = !isQuick(current);
-
-  const p = projectOf(current), dbs = p ? projectDbs(p) : [];
-  const client = p ? (clientById(p.clientId) || { name: 'Unknown client' }) : null;
-  renderContext(p, client, dbs);
+  renderDbBar();
 
   const box = $('msgs'); box.replaceChildren();
   if (!current.messages.length) {
-    const q = isQuick(current);
-    const e = el('div', { className: 'empty' + (q ? ' temp' : '') });
-    if (p) {
-      e.innerHTML = '<h2></h2><p></p>';
-      e.querySelector('h2').textContent = q ? 'Quick Chat' : dbs.length === 1 ? `Ask about ${dbs[0].name}` : 'Ask about this project';
-      e.querySelector('p').textContent = (dbs.length === 1 ? `${client.name}. ${dbs[0].description}`
-        : `${client.name}. Querying ${dbs.map(d => d.name).join(', ')}.`) + (q ? ' This conversation is never saved.' : '');
-    } else {
-      e.innerHTML = q
-        ? '<h2>Quick Chat</h2><p>This conversation is private to this tab. It is never saved and is deleted when you close or reload the page.</p>'
-        : '<h2>How can I help?</h2><p>Ask a question or paste some text. This conversation is saved on this computer.</p>';
-    }
+    const q = isQuick(current), e = el('div', { className: 'empty' + (q ? ' temp' : '') });
+    e.innerHTML = '<h2></h2><p class="lead"></p><p class="fine"></p>';
+    e.querySelector('h2').textContent = DB.tagline || `Ask any questions about ${DB.name}!`;
+    e.querySelector('.lead').textContent = databases().length === 1 ? `One database powers every answer: ${DB.name}. ${DB.description}` : `Answers come from the selected database: ${DB.name}. ${DB.description}`;
+    e.querySelector('.fine').textContent = q ? 'Quick Chat: this conversation is never saved and disappears when you close or reload the page.' : 'This conversation is saved on this computer.';
     const grid = el('div', { className: 'starters' });
-    const starters = !p ? STARTERS : dbs.length === 1 ? dbs[0].starters : [...new Map(dbs.flatMap(d => d.starters.slice(0, 4)).map(x => [x.title, x])).values()].slice(0, 4);
-    starters.forEach(st => {
+    (DB.starters || GENERIC_STARTERS).forEach(st => {
       const b = el('button', { type: 'button', className: 'starter' },
         el('span', { className: 'starter-title', textContent: st.title }), el('span', { className: 'starter-text', textContent: st.prompt }));
       b.onclick = () => {
@@ -290,31 +215,6 @@ function render() {
   }
   current.messages.forEach(m => box.append(msgEl(m)));
   box.scrollTop = box.scrollHeight;
-}
-
-function renderContext(p, client, dbs) {
-  $('contextBar').hidden = !p;
-  if (!p) return;
-  $('contextClient').textContent = client.name;
-  const chips = $('contextChips'); chips.replaceChildren();
-  if (!dbs.length) chips.append(el('span', { className: 'list-empty', textContent: 'No databases. Add one to start querying.' }));
-  dbs.forEach(d => {
-    const chip = el('span', { className: 'chip', title: `${d.engine}, data as of ${fmtDate(d.refreshed)}` }, d.name);
-    if (dbs.length > 1) {
-      const x = el('button', { type: 'button', className: 'chip-x', innerHTML: ICON.del, title: 'Remove from project' });
-      x.setAttribute('aria-label', `Remove ${d.name} from project`);
-      x.onclick = () => { p.dbIds = p.dbIds.filter(id => id !== d.id); persist(); render(); };
-      chip.append(x);
-    }
-    chips.append(chip);
-  });
-  $('viewData').hidden = !dbs.length;
-  const liveDb = dbs.find(x => x.live);
-  if (liveDb && !rag.state.has(liveDb.id)) refreshRag(liveDb);
-  ragUi();
-  const nLive = dbs.filter(d => d.live).length, nSample = dbs.filter(d => !d.custom && !d.live).length;
-  $('sampleTag').hidden = !nLive && !nSample;
-  $('sampleTag').textContent = nLive && nSample ? 'Live + sample data' : nLive ? 'Live data' : 'Sample data';
 }
 
 function msgEl(m) {
@@ -356,17 +256,15 @@ $('msgs').addEventListener('click', e => {
 });
 
 /* ---------- database context for the model ---------- */
-const cell = v => /[",\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : String(v);
-const csv = t => [t.columns.map(cell).join(','), ...t.rows.map(r => r.map(cell).join(','))].join('\n');
 /* ---------- Live database + retrieval-augmented generation (RAG) ---------- */
 // Pipeline: ingest every record from the REST API -> one text chunk per record -> embed with the local
 // embedding model -> keep the vectors in IndexedDB. At question time: embed the question, take the
 // top-K records by cosine similarity, put them in the prompt, and let the chat model answer from them.
 const LIVE_FIELDS = ['name', 'films', 'tvShows', 'videoGames', 'parkAttractions', 'allies', 'enemies'];
 const LIVE_ROWS = 25;
-const RAG = { chunk: 500, batch: 32, topK: 10, docMax: 450 };
+const RAG = { chunk: 500, batch: 32, topK: 10, docMax: 450, hybrid: true, siblings: 3 };   // hybrid = dense vectors + BM25 keywords, fused by rank
 const asArray = v => (Array.isArray(v) ? v : v ? [v] : []);
-const host = d => new URL(d.live.base).host;
+const host = d => new URL(d.live ? d.live.base : d.url).host;
 const abortError = () => new DOMException('Aborted', 'AbortError');
 const raceAbort = (p, signal) => new Promise((res, rej) => {
   if (signal.aborted) return rej(abortError());
@@ -418,6 +316,7 @@ const idbPut = async (k, v) => { const db = await idb(); return new Promise((res
 
 /* ingestion */
 async function fetchCorpus(d, signal, onProgress) {
+  if (!d.live) return fetchLinkRecords(d.url, signal, onProgress, LINK_MAX_RECORDS);
   const first = await liveGet(d, { page: 1, pageSize: 200 }, signal);
   const pages = first.json.info.totalPages, out = new Array(pages);
   out[0] = asArray(first.json.data);
@@ -431,12 +330,10 @@ async function fetchCorpus(d, signal, onProgress) {
   await Promise.all([worker(), worker(), worker(), worker()]);
   return out.flat();
 }
-const DOC_FIELDS = [['Films', 'films'], ['Short films', 'shortFilms'], ['TV shows', 'tvShows'], ['Video games', 'videoGames'], ['Park attractions', 'parkAttractions'], ['Allies', 'allies'], ['Enemies', 'enemies']];
-const recordDoc = c => [`Character: ${c.name}.`, ...DOC_FIELDS.filter(([, k]) => asArray(c[k]).length).map(([l, k]) => `${l}: ${asArray(c[k]).slice(0, 8).join('; ')}.`)].join(' ').slice(0, 700);
 
 /* index lifecycle */
 const rag = { state: new Map(), jobs: new Map(), loaded: new Map(), listeners: new Set() };
-const ragKey = (d, k) => `${d.id}|${embedModel}|${k}`;
+const ragKey = (d, k) => `${d.id}|${embedModel}|v2|${k}`;
 function setRag(d, patch) {
   const st = { ...(rag.state.get(d.id) || {}), ...patch };
   rag.state.set(d.id, st);
@@ -456,13 +353,15 @@ async function loadIndex(d) {
   if (rag.loaded.has(d.id)) return rag.loaded.get(d.id);
   const meta = await idbGet(ragKey(d, 'meta'));
   if (!meta || !meta.complete) return null;
-  const docs = [], vecs = new Float32Array(meta.total * meta.dim);
-  let off = 0;
+  const docs = [], vecs = new Float32Array(meta.total * meta.dim), rec = new Uint32Array(meta.total);
+  let off = 0, n = 0;
   for (let i = 0; i < meta.chunks; i++) {
     const c = await idbGet(ragKey(d, 'c' + i));
-    docs.push(...c.docs); vecs.set(c.vecs, off); off += c.vecs.length;
+    docs.push(...c.docs); vecs.set(c.vecs, off); rec.set(c.rec, n); off += c.vecs.length; n += c.docs.length;
   }
-  const idx = { docs, vecs, dim: meta.dim, total: meta.total };
+  const recChunks = new Map();
+  rec.forEach((r, i) => { const l = recChunks.get(r); if (l) l.push(i); else recChunks.set(r, [i]); });
+  const idx = { docs, vecs, rec, recChunks, lex: RAGCORE.buildLexical(docs), dim: meta.dim, total: meta.total, records: meta.records };
   rag.loaded.set(d.id, idx);
   return idx;
 }
@@ -473,9 +372,12 @@ function startBuild(d) {
   rag.jobs.set(d.id, job);
   setRag(d, { status: 'building', phase: 'download', done: 0, total: 0, error: '' });
   const run = async () => {
-    const docs = (await fetchCorpus(d, sig, n => setRag(d, { phase: 'download', done: n }))).map(recordDoc);
+    const records = await fetchCorpus(d, sig, n => setRag(d, { phase: 'download', done: n }));
+    const docs = [], recIds = [];
+    const chunker = d.live ? RAGCORE.recordChunks : RAGCORE.objectChunks;
+    records.forEach((c, ri) => chunker(c).forEach(t => { docs.push(t); recIds.push(ri); }));
     let meta = await idbGet(ragKey(d, 'meta'));
-    if (!meta || meta.total !== docs.length || meta.complete) meta = { total: docs.length, chunks: 0, complete: false, model: embedModel, dim: 0 };
+    if (!meta || meta.total !== docs.length || meta.complete) meta = { total: docs.length, records: records.length, chunks: 0, complete: false, model: embedModel, dim: 0 };
     let dim = meta.dim;
     for (let s = meta.chunks * RAG.chunk; s < docs.length; s += RAG.chunk) {
       const slice = docs.slice(s, s + RAG.chunk);
@@ -487,7 +389,7 @@ function startBuild(d) {
         out.forEach((v, i) => vecs.set(v, (b + i) * dim));
         setRag(d, { phase: 'embed', done: s + b + out.length, total: docs.length });
       }
-      await idbPut(ragKey(d, 'c' + meta.chunks), { docs: slice, vecs });
+      await idbPut(ragKey(d, 'c' + meta.chunks), { docs: slice, vecs, rec: Uint32Array.from(recIds.slice(s, s + RAG.chunk)) });
       meta.chunks++; meta.dim = dim;
       await idbPut(ragKey(d, 'meta'), meta);
     }
@@ -516,9 +418,7 @@ async function ensureIndex(d, signal, status) {
   return loadIndex(d);
 }
 function ragUi() {
-  const bar = $('ragBar'), p = current && projectOf(current), d = p && projectDbs(p).find(x => x.live);
-  bar.hidden = !d;
-  if (!d) return;
+  const d = activeDb();
   const st = rag.state.get(d.id) || { status: 'unknown' }, pct = st.total ? Math.round(100 * (st.done || 0) / st.total) : 0;
   let text = '', btn = '';
   if (st.status === 'unknown') text = 'Checking search index...';
@@ -533,7 +433,7 @@ function ragUi() {
   $('ragBtn').textContent = btn; $('ragBtn').hidden = !btn;
 }
 $('ragBtn').onclick = async () => {
-  const p = current && projectOf(current), d = p && projectDbs(p).find(x => x.live); if (!d) return;
+  const d = activeDb();
   const st = rag.state.get(d.id) || {};
   if (st.status === 'building') return rag.jobs.get(d.id).ctl.abort();
   if (st.status === 'ready') {
@@ -551,14 +451,15 @@ async function ragSection(d, c, question, ctl, status, sources) {
   const prev = c.messages.slice(0, -2).filter(m => m.role === 'user' && m.content).slice(-1)[0];
   const q = prev && question.trim().split(/\s+/).length <= 6 ? `${prev.content} ${question}` : question;   // short follow-ups borrow the last question
   const [qv] = await embed([queryPrefix(q)], sig);
-  const { dim, vecs, docs } = idx, n = docs.length, scores = new Float32Array(n);
-  for (let i = 0; i < n; i++) { let s = 0; const o = i * dim; for (let j = 0; j < dim; j++) s += vecs[o + j] * qv[j]; scores[i] = s; }
-  const top = Array.from({ length: n }, (_, i) => i).sort((a, b) => scores[b] - scores[a]).slice(0, RAG.topK);
-  top.forEach((i, r) => sources.push({ n: r + 1, score: +scores[i].toFixed(3), text: docs[i] }));
-  return `\nRetrieved context from live database "${d.name}" (${d.engine}, ${host(d)}). Its vector index holds ${idx.total} character records. These are the ${top.length} records most similar to the question, ranked by cosine similarity; other matching records may exist that are not shown.\n` +
-    top.map((i, r) => `[${r + 1}] (similarity ${scores[i].toFixed(2)}) ${clip(docs[i], RAG.docMax)}`).join('\n');
+  const hits = RAGCORE.search({ vecs: idx.vecs, dim: idx.dim, qv, rec: idx.rec, lex: idx.lex, query: q, hybrid: RAG.hybrid, k: RAG.topK });
+  // Best chunk per record; for the top few records add their other chunks so long lists stay complete.
+  const texts = hits.map((h, r) => (r < RAG.siblings ? idx.recChunks.get(h.rec).slice(0, 3).map(i => idx.docs[i]).join(' ') : idx.docs[h.chunk]));
+  hits.forEach((h, r) => sources.push({ n: r + 1, score: +h.cosine.toFixed(3), text: texts[r] }));
+  return `\nRetrieved context from database "${d.name}" (${d.engine}, ${host(d)}). Its search index holds ${idx.records} records. These are the ${hits.length} records that best match the question (hybrid vector and keyword search); other matching records may exist that are not shown.\n` +
+    hits.map((h, r) => `[${r + 1}] ${clip(texts[r], RAG.docMax * (r < RAG.siblings ? 2 : 1))}`).join('\n');
 }
 function renderLiveBlock(d, body) {
+  if (!d.live) return renderLinkBlock(d, body);
   const meta = el('span', { textContent: 'loading...' });
   const holder = el('div', { className: 'data-scroll' }, el('div', { className: 'list-empty', textContent: `Loading from ${host(d)}...` }));
   body.append(el('div', { className: 'data-block' }, el('h3', { textContent: 'characters' }, meta), holder));
@@ -570,24 +471,32 @@ function renderLiveBlock(d, body) {
 }
 
 async function systemPrompt(c, question, ctl, status, trace) {
-  const p = projectOf(c), dbs = p ? projectDbs(p) : [], client = p && clientById(p.clientId);
-  if (!p || !dbs.length) return null;
-  const parts = [];
-  for (const d of dbs) {
-    if (d.live) parts.push(await ragSection(d, c, question, ctl, status, trace));
-    else parts.push(...(d.tables.length
-      ? d.tables.map(t => `\nDatabase "${d.name}", table ${t.name} (${t.rows.length} rows)\n${csv(t)}`)
-      : [`\nDatabase "${d.name}" has no tables loaded.`]));
-  }
+  const d = dbOf(c), section = await ragSection(d, c, question, ctl, status, trace);
   return [
-    `You are a data assistant for the project "${p.name}" (client: ${client ? client.name : 'unknown'}). Today is ${todayIso()}.`,
-    `You can query ${dbs.length === 1 ? 'one database' : dbs.length + ' databases'}: ${dbs.map(d => `"${d.name}" (${d.engine}, ${d.live ? 'live data' : `data as of ${fmtDate(d.refreshed)}`})`).join('; ')}.`,
-    'Answer using ONLY the data below. Briefly state which database, table or query and which fields you used, and show any calculation. If the data cannot answer the question, say so plainly and never invent figures. For retrieved records, answer only from them, cite them like [1], and say when they may not be the complete list. Use markdown tables for tabular results. Be concise.',
-    ...parts,
+    d.live
+      ? `You are an assistant that answers questions about Disney characters. You have exactly one database: "${d.name}" (${d.engine}). Today is ${todayIso()}.`
+      : `You are a data assistant. You have exactly one database: "${d.name}" (${d.engine}, from ${host(d)}). Today is ${todayIso()}.`,
+    `Answer using ONLY the retrieved records below, never general knowledge. Put a citation like [1] after every claim, and inside every table row. Briefly say which fields you used. If the question is not about ${d.live ? 'Disney characters' : 'this database'} (for example geography, maths or general trivia), reply only that this database cannot answer it, give no answer to the question itself, and do not cite. If the records do not contain the answer, say so plainly and never invent facts. The records may not be the complete list, so say when more may exist. Use markdown tables for tabular results. Be concise.`,
+    section,
   ].join('\n');
 }
 
 /* ---------- sending ---------- */
+const SCOPE_SYSTEM = 'You classify questions for a database of Disney characters (their films, TV shows, video games, park attractions, allies, enemies; also questions about the database itself such as its size or fields). Reply YES if the latest user message could be answered from that database, including any request about a named person, character, film, show or game that might be Disney-related, and short follow-ups like "which of them are villains". Reply NO only if it is clearly general knowledge unrelated to Disney (geography, maths, science, coding, writing tasks, current events). Examples: "Tell me about Mickey Mouse." YES. "Who is Elsa?" YES. "How many characters are there?" YES. "What is the capital of France?" NO. "Write a haiku about autumn" NO. "What is 12 times 9?" NO. Reply with exactly one word: YES or NO.';
+async function inScope(text, history, signal) {
+  try {
+    const model = $('model').value, recent = history.slice(-4).map(m => `${m.role}: ${clip(m.content, 300)}`).join('\n');
+    const user = `${recent ? 'Conversation so far:\n' + recent + '\n\n' : ''}Latest user message: ${text}`;
+    const options = { temperature: 0, seed: 7, num_ctx: NUM_CTX, num_predict: 4 };
+    const qwen = /qwen3/i.test(model);
+    const r = await (await api(qwen ? '/api/generate' : '/api/chat', { method: 'POST', signal, headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(qwen
+        ? { model, stream: false, raw: true, keep_alive: KEEP_ALIVE, options, prompt: `<|im_start|>system\n${SCOPE_SYSTEM}<|im_end|>\n<|im_start|>user\n${user}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n` }
+        : { model, stream: false, think: false, keep_alive: KEEP_ALIVE, options, messages: [{ role: 'system', content: SCOPE_SYSTEM }, { role: 'user', content: user }] }) })).json();
+    return !/^\s*no\b/i.test(qwen ? r.response : (r.message && r.message.content) || '');
+  } catch (e) { if (e.name === 'AbortError') throw e; return true; }   // if the check fails, fall through to the normal answer
+}
+
 async function send(text) {
   const c = current;
   c.messages.push({ role: 'user', content: text });
@@ -605,14 +514,19 @@ async function send(text) {
   try {
     const history = c.messages.slice(0, -1).filter(m => m.content).map(({ role, content }) => ({ role, content }));
     reply.sources = [];
+    const d = dbOf(c);
+    if (d.live && !(await inScope(text, history, abort.signal))) {   // scope gate: refuse before retrieval and generation
+      reply.content = `That question is outside this database. ${d.name} only covers Disney characters: their films, TV shows, video games, park attractions, allies and enemies. Ask about one of those.`;
+      throw Object.assign(new Error('scoped'), { scoped: true });
+    }
     const sys = await systemPrompt(c, text, abort, st => { reply.status = st; if (current === c) fill(node, reply); }, reply.sources);
     reply.status = '';
     const r = await api('/api/chat', {
       method: 'POST', signal: abort.signal, headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ model: $('model').value, stream: true, messages: sys ? [{ role: 'system', content: sys }, ...history] : history,
+      body: JSON.stringify({ model: $('model').value, stream: true, messages: [{ role: 'system', content: sys }, ...history],
         keep_alive: KEEP_ALIVE,
         // Low temperature and a fixed seed for answers grounded in data, so the same question gives the same, faithful answer.
-        options: { num_ctx: NUM_CTX, temperature: sys ? 0.1 : 0.3, ...(sys ? { seed: 7 } : {}) } }),
+        options: { num_ctx: NUM_CTX, temperature: 0.1, seed: 7 } }),
     });
     const reader = r.body.getReader(), dec = new TextDecoder(); let buf = '';
     for (;;) {
@@ -629,7 +543,7 @@ async function send(text) {
       }
     }
   } catch (e) {
-    if (e.name !== 'AbortError') reply.error = e.message || 'The request failed.';
+    if (e.name !== 'AbortError' && !e.scoped) reply.error = e.message || 'The request failed.';
   }
   pending.delete(reply);
   if (reply.sources && !reply.sources.length) delete reply.sources;
@@ -639,8 +553,8 @@ async function send(text) {
   if (current === c) render();
 }
 
-/* ---------- CSV parsing (for user-added databases) ---------- */
-const MAX_ROWS = 200;
+/* ---------- Linked databases: add another database from a link ---------- */
+const LINK_MAX_RECORDS = 20000, LINK_MAX_PAGES = 400;
 function parseCsv(text) {
   const first = text.split(/\r?\n/, 1)[0] || '';
   const delim = first.includes('\t') && !first.includes(',') ? '\t' : ',';
@@ -657,235 +571,171 @@ function parseCsv(text) {
   endRow();
   return rows;
 }
-const EXAMPLE_CSV = 'account_id,segment,region,monthly_spend,status\nA-101,Enterprise,EMEA,12400,Active\nA-102,Mid-market,AMER,3150,Active\nA-103,Enterprise,APAC,9800,Churn risk\nA-104,SMB,EMEA,640,Active\nA-105,Mid-market,AMER,2750,Paused\nA-106,SMB,APAC,520,Active';
-const ENGINES = ['PostgreSQL', 'MySQL', 'SQL Server', 'Azure SQL', 'Oracle', 'Snowflake', 'BigQuery', 'Other'];
-const INDUSTRIES = ['Retail', 'Healthcare', 'Financial Services', 'Transport & Logistics', 'Energy & Utilities', 'Public Sector', 'Manufacturing', 'Telecom', 'Other'];
-const GENERIC_STARTERS = [
-  { title: 'Describe the data', prompt: 'Describe the data available in this database: tables, columns and what each appears to represent.' },
-  { title: 'Key figures', prompt: 'Give me the key summary figures from this data in a short table.' },
-  { title: 'Top and bottom', prompt: 'What are the top three and bottom three records by the main numeric column?' },
-  { title: 'Anything unusual', prompt: 'Point out anything unusual or inconsistent in this data.' },
-];
-
-/* ---------- Project wizard (create project / add databases / add client / add database) ---------- */
-const wiz = { mode: 'create', step: 'client', clientId: null, dbIds: new Set(), name: '', nameEdited: false, projectId: null, form: {} };
-const dlg = $('projectDialog');
-
-function openWizard() {
-  Object.assign(wiz, { mode: 'create', step: 'client', clientId: null, dbIds: new Set(), name: '', nameEdited: false, projectId: null, form: {} });
-  renderWizard(); dlg.showModal();
-}
-function openAddDb(p) {
-  Object.assign(wiz, { mode: 'add', step: 'db', clientId: p.clientId, dbIds: new Set(), name: '', nameEdited: true, projectId: p.id, form: {} });
-  renderWizard(); dlg.showModal();
-}
-function dbStats(d) {
-  if (d.live) return 'Live API, searched with a vector index';
-  const rows = d.tables.reduce((n, t) => n + t.rows.length, 0);
-  return d.tables.length ? `${d.tables.length} table${d.tables.length > 1 ? 's' : ''}, ${rows} rows` : 'No data loaded';
-}
-function selectableDbs() {
-  const inProject = wiz.mode === 'add' ? new Set((projects.find(p => p.id === wiz.projectId) || {}).dbIds || []) : new Set();
-  return allDatabases().filter(d => d.clientId === wiz.clientId && !inProject.has(d.id));
-}
-function field(label, input, id, help) {
-  const f = el('div', { className: 'field' }, el('label', { htmlFor: id, textContent: label }), input);
-  if (help) f.append(el('div', { className: 'field-help', textContent: help }));
-  return f;
-}
-function addCard(text, onClick) {
-  const b = el('button', { type: 'button', className: 'card card-add', innerHTML: ICON.plus });
-  b.append(el('span', { className: 'card-title', textContent: text }));
-  b.onclick = onClick;
-  return b;
-}
-function setErr(msg) { const e = $('pdError'); if (e) e.textContent = msg || ''; }
-
-function renderWizard() {
-  const addMode = wiz.mode === 'add', proj = addMode && projects.find(p => p.id === wiz.projectId);
-  $('pdTitle').textContent = addMode ? `Add databases to ${proj ? proj.name : 'project'}` : 'New project';
-  const inClient = wiz.step === 'client' || wiz.step === 'newClient';
-  $('pdSteps').replaceChildren(...(addMode ? [] : ['1. Client', '2. Database'].map((t, i) => el((i === 0) === inClient ? 'b' : 'span', { textContent: t }))));
-  const body = $('pdBody'); body.replaceChildren();
-  $('pdBack').hidden = wiz.step === 'client' || (wiz.step === 'db' && addMode);
-
-  if (wiz.step === 'client') renderClientStep(body);
-  else if (wiz.step === 'newClient') renderNewClientStep(body);
-  else if (wiz.step === 'db') renderDbStep(body);
-  else renderNewDbStep(body);
-}
-
-function renderClientStep(body) {
-  $('pdNext').textContent = 'Next'; $('pdNext').disabled = !wiz.clientId;
-  body.append(el('p', { className: 'dialog-lead', textContent: 'Select a recent client to start a project for, or add a new one.' }));
-  const cards = el('div', { className: 'cards', role: 'radiogroup' });
-  cards.setAttribute('aria-label', 'Recent clients');
-  allClients().forEach(c => {
-    const card = el('button', { type: 'button', className: 'card' },
-      el('span', { className: 'card-top' }, el('span', { className: 'card-title', textContent: c.name }), el('span', { className: 'tag', textContent: c.industry })),
-      el('span', { className: 'card-meta', textContent: c.live ? 'Live public data source' : `Last active ${c.lastActive}` }));
-    card.setAttribute('role', 'radio'); card.setAttribute('aria-checked', String(wiz.clientId === c.id));
-    card.onclick = () => { if (wiz.clientId !== c.id) { wiz.dbIds = new Set(); wiz.name = ''; wiz.nameEdited = false; } wiz.clientId = c.id; renderWizard(); };
-    card.ondblclick = () => { wiz.clientId = c.id; wiz.step = 'db'; renderWizard(); };
-    cards.append(card);
-  });
-  cards.append(addCard('Add new client', () => { wiz.form = {}; wiz.step = 'newClient'; renderWizard(); }));
-  body.append(cards);
-}
-
-function renderNewClientStep(body) {
-  $('pdNext').textContent = 'Add client'; $('pdNext').disabled = false;
-  const f = wiz.form;
-  body.append(el('p', { className: 'dialog-lead', textContent: 'Add a client. You can attach databases to it in the next step.' }));
-  const name = el('input', { id: 'ncName', type: 'text', maxLength: 80, value: f.name || '', placeholder: 'Client name' });
-  name.oninput = () => { f.name = name.value; setErr(''); };
-  const ind = el('select', { id: 'ncIndustry' }, ...INDUSTRIES.map(i => el('option', { value: i, textContent: i })));
-  ind.value = f.industry || INDUSTRIES[0]; f.industry = ind.value; ind.onchange = () => { f.industry = ind.value; };
-  body.append(field('Client name', name, 'ncName'), field('Industry', ind, 'ncIndustry'), el('div', { id: 'pdError', className: 'form-error', role: 'alert' }));
-  name.focus();
-  name.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); $('pdNext').click(); } };
-}
-
-function renderDbStep(body) {
-  const client = clientById(wiz.clientId), addMode = wiz.mode === 'add';
-  $('pdNext').textContent = addMode ? 'Add to project' : 'Create project';
-  $('pdNext').disabled = !wiz.dbIds.size || (!addMode && !wiz.name.trim());
-  body.append(el('p', { className: 'dialog-lead', textContent: `Select one or more databases to query for ${client.name}, or add a new one.` }));
-  const cards = el('div', { className: 'cards', role: 'group' });
-  cards.setAttribute('aria-label', 'Databases');
-  const list = selectableDbs();
-  list.forEach(d => {
-    const card = el('button', { type: 'button', className: 'card' },
-      el('span', { className: 'card-top' }, el('span', { className: 'card-title', textContent: d.name }), el('span', { className: 'tag', textContent: d.engine })),
-      el('span', { className: 'card-desc', textContent: d.description || 'No description' }),
-      el('span', { className: 'card-meta', textContent: d.live ? `${dbStats(d)}  -  live data from ${new URL(d.live.base).host}` : `${dbStats(d)}  -  ${d.custom ? 'added by you' : 'sample data'}  -  refreshed ${fmtDate(d.refreshed)}` }));
-    card.setAttribute('role', 'checkbox'); card.setAttribute('aria-checked', String(wiz.dbIds.has(d.id)));
-    card.onclick = () => { wiz.dbIds.has(d.id) ? wiz.dbIds.delete(d.id) : wiz.dbIds.add(d.id); autoName(client); renderWizard(); };
-    cards.append(card);
-  });
-  if (!list.length) cards.append(el('div', { className: 'list-empty', textContent: addMode ? 'All of this client\'s databases are already in the project.' : 'This client has no databases yet.' }));
-  cards.append(addCard('Add new database', () => { wiz.form = { engine: ENGINES[0] }; wiz.step = 'newDb'; renderWizard(); }));
-  body.append(cards);
-  if (!addMode) {
-    const input = el('input', { id: 'pdName', type: 'text', value: wiz.name, maxLength: 80, placeholder: 'Project name' });
-    input.oninput = () => { wiz.name = input.value; wiz.nameEdited = true; $('pdNext').disabled = !wiz.dbIds.size || !wiz.name.trim(); };
-    input.onkeydown = e => { if (e.key === 'Enter' && !$('pdNext').disabled) { e.preventDefault(); $('pdNext').click(); } };
-    body.append(field('Project name', input, 'pdName'));
+const NEXT_PATHS = [['info', 'nextPage'], ['next'], ['nextPage'], ['next_page'], ['links', 'next'], ['paging', 'next'], ['meta', 'next'], ['pagination', 'next']];
+const dig = (o, path) => path.reduce((x, k) => (x && typeof x === 'object' ? x[k] : undefined), o);
+function recordsFromJson(j) {
+  if (Array.isArray(j)) return j;
+  if (j && typeof j === 'object') {
+    for (const k of ['data', 'results', 'items', 'records', 'rows', 'entries', 'content']) if (Array.isArray(j[k])) return j[k];
+    const lists = Object.values(j).filter(v => Array.isArray(v) && v.length && typeof v[0] === 'object').sort((a, b) => b.length - a.length);
+    if (lists.length) return lists[0];
   }
+  return [];
 }
-function autoName(client) {
-  if (wiz.nameEdited) return;
-  const chosen = [...wiz.dbIds].map(dbById).filter(Boolean);
-  wiz.name = !chosen.length ? '' : chosen.length === 1 ? `${client.name} - ${chosen[0].name}` : `${client.name} - ${chosen.length} databases`;
-}
-
-function renderNewDbStep(body) {
-  const client = clientById(wiz.clientId), f = wiz.form;
-  $('pdNext').textContent = 'Add database'; $('pdNext').disabled = false;
-  body.append(el('p', { className: 'dialog-lead', textContent: `Add a database for ${client.name}. Paste or upload a CSV to load a table the assistant can query.` }));
-  const name = el('input', { id: 'ndName', type: 'text', maxLength: 80, value: f.name || '', placeholder: 'e.g. Customer Accounts' });
-  name.oninput = () => { f.name = name.value; setErr(''); };
-  const eng = el('select', { id: 'ndEngine' }, ...ENGINES.map(i => el('option', { value: i, textContent: i })));
-  eng.value = f.engine || ENGINES[0]; eng.onchange = () => { f.engine = eng.value; };
-  const desc = el('input', { id: 'ndDesc', type: 'text', maxLength: 160, value: f.description || '', placeholder: 'What does this database contain? (optional)' });
-  desc.oninput = () => { f.description = desc.value; };
-  const tname = el('input', { id: 'ndTable', type: 'text', maxLength: 40, value: f.tableName || '', placeholder: 'data' });
-  tname.oninput = () => { f.tableName = tname.value; };
-  const area = el('textarea', { id: 'ndCsv', rows: 7, spellcheck: false, value: f.csv || '', placeholder: 'column_a,column_b\nvalue,value' });
-  area.oninput = () => { f.csv = area.value; setErr(''); };
-  const file = el('input', { type: 'file', accept: '.csv,.tsv,.txt,text/csv', id: 'ndFile' });
-  file.onchange = async () => {
-    const fl = file.files[0]; if (!fl) return;
-    if (fl.size > 2 * 1024 * 1024) return setErr('That file is larger than 2 MB. Use a smaller extract.');
-    f.csv = await fl.text(); area.value = f.csv;
-    if (!f.tableName) { f.tableName = fl.name.replace(/\.\w+$/, ''); tname.value = f.tableName; }
-    setErr('');
-  };
-  const example = el('button', { type: 'button', className: 'link-btn', textContent: 'Use example data' });
-  example.onclick = () => { f.csv = EXAMPLE_CSV; area.value = EXAMPLE_CSV; if (!f.tableName) { f.tableName = 'accounts'; tname.value = 'accounts'; } };
-  body.append(field('Database name', name, 'ndName'),
-    el('div', { className: 'field-row' }, field('Engine', eng, 'ndEngine'), field('Description', desc, 'ndDesc')),
-    field('Table name', tname, 'ndTable'),
-    field('Table data (CSV)', area, 'ndCsv', `First row must be column headers. Only the first ${MAX_ROWS} rows are used. Leave empty to add the database without data.`),
-    el('div', { className: 'field-actions' }, file, example),
-    el('div', { id: 'pdError', className: 'form-error', role: 'alert' }));
-  name.focus();
-}
-
-function submitNewClient() {
-  const f = wiz.form, name = (f.name || '').trim();
-  if (!name) return setErr('Enter a client name.');
-  if (allClients().some(c => c.name.toLowerCase() === name.toLowerCase())) return setErr('A client with that name already exists.');
-  const c = { id: 'c-' + uid(), name, industry: f.industry || 'Other', lastActive: 'Just added', custom: true };
-  customClients.unshift(c); persist();
-  wiz.clientId = c.id; wiz.dbIds = new Set(); wiz.step = 'db'; renderWizard();
-}
-
-function submitNewDb() {
-  const f = wiz.form, name = (f.name || '').trim();
-  if (!name) return setErr('Enter a database name.');
-  const tables = [];
-  if ((f.csv || '').trim()) {
-    const parsed = parseCsv(f.csv.trim());
-    if (parsed.length < 2) return setErr('The CSV needs a header row and at least one data row.');
-    const columns = parsed[0].map(c => c.trim());
-    if (columns.some(c => !c) || new Set(columns.map(c => c.toLowerCase())).size !== columns.length) return setErr('Column headers must be non-empty and unique.');
-    const rows = parsed.slice(1, MAX_ROWS + 1).map(r => columns.map((_, i) => (r[i] || '').trim()));
-    const tn = (f.tableName || '').trim().replace(/[^\w]+/g, '_').replace(/^_+|_+$/g, '') || 'data';
-    tables.push({ name: tn, columns, rows });
+async function fetchLinkPage(url, signal) {
+  let r;
+  try { r = await fetch(url, { signal }); }
+  catch (e) {
+    if (e.name === 'AbortError') throw e;
+    throw new Error('The browser could not read that link. The address may be wrong, or the server does not allow requests from this page (CORS). Only https links and localhost links can be read.');
   }
+  if (!r.ok) throw new Error(`The link returned an error (${r.status}).`);
+  const t = (await r.text()).trim();
+  let records, kind, next = null;
+  if (t.startsWith('{') || t.startsWith('[')) {
+    let j; try { j = JSON.parse(t); } catch { throw new Error('The link looks like JSON but could not be parsed.'); }
+    kind = 'JSON'; records = recordsFromJson(j);
+    for (const p of NEXT_PATHS) { const v = dig(j, p); if (typeof v === 'string' && v) { next = v; break; } }
+  } else {
+    const rows = parseCsv(t);
+    if (rows.length < 2) throw new Error('The link did not return JSON, or a CSV with a header row and data.');
+    kind = 'CSV';
+    const cols = rows[0].map((c, i) => c.trim() || `column${i + 1}`);
+    records = rows.slice(1).map(row => Object.fromEntries(cols.map((c, i) => [c, (row[i] || '').trim()])));
+  }
+  records = records.map(x => (x && typeof x === 'object' && !Array.isArray(x) ? x : { value: x }));
+  if (next) {
+    try { const u = new URL(next, url); if (u.protocol === 'http:' && new URL(url).protocol === 'https:') u.protocol = 'https:'; next = u.href; } catch { next = null; }
+  }
+  return { records, kind, next };
+}
+async function fetchLinkRecords(url, signal, onProgress, max) {   // follows "next page" links when the API provides them
+  const out = [], seen = new Set();
+  let next = url, pages = 0;
+  while (next && !seen.has(next) && pages < LINK_MAX_PAGES && out.length < max) {
+    seen.add(next); pages++;
+    const page = await fetchLinkPage(next, signal);
+    out.push(...page.records);
+    if (onProgress) onProgress(out.length);
+    next = page.next;
+  }
+  return out.slice(0, max);
+}
+function checkLinkUrl(raw) {
+  let u; try { u = new URL(raw.trim()); } catch { throw new Error('Enter a full link, for example https://api.example.com/items'); }
+  if (!/^https?:$/.test(u.protocol)) throw new Error('Use an https link.');
+  if (u.protocol === 'http:' && !/^(localhost|127\.0\.0\.1)$/.test(u.hostname)) throw new Error('Use an https link. Plain http links are blocked by the browser.');
+  if (u.username || u.password) throw new Error('The link contains a username or password. Remove it: credentials must not be stored here.');
+  if (/(^|[?&])(api[-_]?key|key|token|access[-_]?token|secret|password|passwd|auth|signature|sig)=/i.test(u.search))
+    throw new Error('The link appears to contain a key or token. Use a link without credentials: it would be stored in this browser and in data/databases.json.');
+  return u.href;
+}
+function defaultName(url) {
+  const u = new URL(url), part = u.pathname.split('/').filter(Boolean).pop() || u.hostname;
+  const n = decodeURIComponent(part).replace(/\.\w+$/, '').replace(/[-_]+/g, ' ').trim() || u.hostname;
+  return n.charAt(0).toUpperCase() + n.slice(1);
+}
+
+const addDlg = $('addDbDialog'), ad = { probe: null };
+function adReset() {
+  ad.probe = null; $('adResult').replaceChildren(); $('adError').textContent = ''; $('adNext').textContent = 'Check link';
+}
+function openAddDb() {
+  for (const id of ['adUrl', 'adName', 'adDesc']) $(id).value = '';
+  adReset(); addDlg.showModal(); $('adUrl').focus();
+}
+$('adUrl').addEventListener('input', adReset);
+$('adUrl').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); $('adNext').click(); } });
+$('adCancel').onclick = $('adClose').onclick = () => addDlg.close();
+$('adNext').onclick = async () => {
+  const err = $('adError'), btn = $('adNext');
+  err.textContent = '';
+  if (!ad.probe) {                                        // step 1: check the link and show what was found
+    try {
+      const url = checkLinkUrl($('adUrl').value);
+      if (customDatabases.some(d => d.url === url)) throw new Error('That link has already been added.');
+      btn.disabled = true; btn.textContent = 'Checking...';
+      const page = await fetchLinkPage(url);
+      if (!page.records.length) throw new Error('No records were found at that link. It should return a list of objects (JSON) or a CSV with a header row.');
+      const fields = [...new Set(page.records.slice(0, 50).flatMap(r => Object.keys(r)))];
+      ad.probe = { url, kind: page.kind, count: page.records.length, more: !!page.next, fields };
+      const box = el('div', { className: 'link-result' });
+      box.append(el('div', {}, el('b', { textContent: `Found ${page.kind} data: ` }),
+        `${page.records.length} record${page.records.length === 1 ? '' : 's'} on the first page${page.next ? ', and more pages follow' : ''}.`));
+      box.append(el('div', { textContent: `Fields: ${clip(fields.slice(0, 14).join(', '), 200)}` }));
+      box.append(el('code', { textContent: clip(JSON.stringify(page.records[0]), 260) }));
+      box.append(el('div', { textContent: 'Indexing runs on this computer the first time you ask a question, at roughly 2,000 records per minute.' }));
+      $('adResult').replaceChildren(box);
+      if (!$('adName').value.trim()) $('adName').value = defaultName(url);
+      btn.textContent = 'Add database';
+    } catch (e) { err.textContent = e.message; btn.textContent = 'Check link'; }
+    finally { btn.disabled = false; }
+    return;
+  }
+  const url = ad.probe.url;                               // step 2: add it
   const d = {
-    id: 'd-' + uid(), clientId: wiz.clientId, name, engine: f.engine || 'Other', refreshed: todayIso(), custom: true,
-    description: (f.description || '').trim() || 'Database added by you.', tables, starters: GENERIC_STARTERS,
+    id: 'u-' + uid().slice(0, 8), name: $('adName').value.trim() || defaultName(url), engine: `${ad.probe.kind} link`, url, custom: true,
+    description: $('adDesc').value.trim() || `Records loaded from ${new URL(url).host}.`, fields: ad.probe.fields.slice(0, 20), added: Date.now(),
   };
   customDatabases.push(d); persist();
-  wiz.dbIds.add(d.id); autoName(clientById(wiz.clientId));
-  wiz.step = 'db'; renderWizard();
+  addDlg.close();
+  newChat(d.id);
+};
+$('addDbBtn').onclick = openAddDb;
+
+const idbDel = async k => { const db = await idb(); return new Promise((res, rej) => { const tx = db.transaction('kv', 'readwrite'); tx.objectStore('kv').delete(k); tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); }); };
+async function removeDb(d) {
+  if (!confirm(`Remove "${d.name}"? Chats that use it will switch to ${BUILTIN.name}, and its saved search index is deleted.`)) return;
+  if (rag.jobs.has(d.id)) rag.jobs.get(d.id).ctl.abort();
+  try {
+    const meta = await idbGet(ragKey(d, 'meta'));
+    if (meta) { for (let i = 0; i < (meta.chunks || 0); i++) await idbDel(ragKey(d, 'c' + i)); await idbDel(ragKey(d, 'meta')); }
+  } catch { /* storage unavailable */ }
+  rag.loaded.delete(d.id); rag.state.delete(d.id);
+  customDatabases = customDatabases.filter(x => x !== d);
+  [...saved, ...quick].forEach(c => { if (c.dbId === d.id) c.dbId = BUILTIN.id; });
+  persist(); render();
+}
+$('removeDb').onclick = () => { const d = activeDb(); if (d.custom) removeDb(d); };
+$('dbSelect').onchange = e => { if (current.messages.length) newChat(e.target.value); else { current.dbId = e.target.value; render(); } };
+
+function setDbMeta(d) {
+  $('dbMeta').textContent = d.live ? (d.total ? `${d.total.toLocaleString('en-GB')} characters, live from ${host(d)}` : `live from ${host(d)}`) : `${d.engine} from ${host(d)}`;
+}
+function renderDbBar() {
+  const d = activeDb(), all = databases(), sel = $('dbSelect');
+  $('dbName').hidden = all.length > 1; $('dbName').textContent = d.name;
+  sel.hidden = all.length === 1;
+  if (all.length > 1) { sel.replaceChildren(...all.map(x => el('option', { value: x.id, textContent: x.name }))); sel.value = d.id; }
+  $('dbTag').textContent = all.length === 1 ? 'Only data source' : `${all.length} databases`;
+  $('removeDb').hidden = !d.custom;
+  setDbMeta(d);
+  if (d.live && !d.total && !d.totalPending) { d.totalPending = true; liveTotal(d).then(n => { d.total = n; if (activeDb() === d) setDbMeta(d); }).catch(() => {}); }
+  if (!rag.state.has(d.id)) refreshRag(d);
+  ragUi();
+}
+function renderLinkBlock(d, body) {
+  const meta = el('span', { textContent: 'loading...' });
+  const holder = el('div', { className: 'data-scroll' }, el('div', { className: 'list-empty', textContent: `Loading from ${host(d)}...` }));
+  body.append(el('div', { className: 'data-block' }, el('h3', { textContent: 'records' }, meta), holder));
+  fetchLinkRecords(d.url, undefined, null, LIVE_ROWS).then(recs => {
+    const cols = [...new Set(recs.flatMap(r => Object.keys(r)))].slice(0, 8);
+    const cellText = v => (v == null ? '' : clip(typeof v === 'object' ? JSON.stringify(v) : String(v), 80));
+    holder.replaceChildren(tableEl({ columns: cols, rows: recs.map(r => cols.map(c => cellText(r[c]))) }));
+    meta.textContent = `from ${host(d)} - first ${recs.length} records`;
+  }).catch(e => { holder.replaceChildren(el('div', { className: 'list-empty', textContent: e.message })); meta.textContent = ''; });
 }
 
-$('pdNext').onclick = () => {
-  if (wiz.step === 'client') { wiz.step = 'db'; return renderWizard(); }
-  if (wiz.step === 'newClient') return submitNewClient();
-  if (wiz.step === 'newDb') return submitNewDb();
-  if (wiz.mode === 'add') {
-    const p = projects.find(x => x.id === wiz.projectId);
-    if (p) { p.dbIds = [...new Set([...(p.dbIds || []), ...wiz.dbIds])]; p.collapsed = false; persist(); }
-    dlg.close(); return render();
-  }
-  const p = { id: uid(), name: wiz.name.trim(), clientId: wiz.clientId, dbIds: [...wiz.dbIds], created: Date.now() };
-  projects.unshift(p); persist(); dlg.close(); newChat(p.id);
-};
-$('pdBack').onclick = () => {
-  if (wiz.step === 'newClient') wiz.step = 'client';
-  else if (wiz.step === 'newDb') wiz.step = 'db';
-  else wiz.step = 'client';
-  renderWizard();
-};
-$('pdCancel').onclick = $('pdClose').onclick = () => dlg.close();
-
-/* ---------- View data dialog ---------- */
+/* ---------- Browse data dialog ---------- */
 $('viewData').onclick = () => {
-  const p = projectOf(current); if (!p) return;
-  const dbs = projectDbs(p); if (!dbs.length) return;
-  $('ddTitle').textContent = dbs.length === 1 ? dbs[0].name : 'Project databases';
-  $('ddSub').textContent = `${(clientById(p.clientId) || {}).name || ''}  -  ${dbs.map(d => `${d.name} (${d.engine})`).join(', ')}`;
+  const d = activeDb();
+  $('ddTitle').textContent = d.name;
+  $('ddSub').textContent = `${d.engine}  -  ${host(d)}${databases().length === 1 ? '  -  the only database in this app' : ''}`;
   const body = $('ddBody'); body.replaceChildren();
-  dbs.forEach(d => {
-    if (dbs.length > 1) body.append(el('h3', { className: 'db-heading', textContent: `${d.name}  -  ${d.live ? 'live data' : `data as of ${fmtDate(d.refreshed)}`}${d.custom || d.live ? '' : '  -  sample data'}` }));
-    if (d.live) return renderLiveBlock(d, body);
-    if (!d.tables.length) body.append(el('p', { className: 'dialog-lead', textContent: 'No tables loaded for this database.' }));
-    d.tables.forEach(t => {
-      const table = el('table', { className: 'data-table' });
-      table.append(el('thead', {}, el('tr', {}, ...t.columns.map(c => el('th', { textContent: c })))),
-        el('tbody', {}, ...t.rows.map(r => el('tr', {}, ...r.map(v => el('td', { textContent: String(v) }))))));
-      body.append(el('div', { className: 'data-block' },
-        el('h3', { textContent: t.name }, el('span', { textContent: `${t.rows.length} rows` })), el('div', { className: 'data-scroll' }, table)));
-    });
-  });
+  renderLiveBlock(d, body);
   $('dataDialog').showModal();
 };
 $('ddClose').onclick = () => $('dataDialog').close();
-$('addDb').onclick = () => { const p = projectOf(current); if (p) openAddDb(p); };
 
 /* ---------- AI Smart Prompting ---------- */
 const REFINE_SYSTEM = [
@@ -974,10 +824,9 @@ async function runRefine() {
   refine.busy = true; refine.ctl = ctl; setRefineUi();
   const timer = setTimeout(() => ctl.abort(), REFINE_TIMEOUT_MS);
   try {
-    const p = projectOf(current), dbs = p ? projectDbs(p) : [];
     const model = $('model').value, ctx = conversationContext(current);
     const user = [
-      p ? `Project context: client "${(clientById(p.clientId) || {}).name || 'unknown'}", databases: ${dbs.map(d => d.name).join(', ') || 'none'}.` : '',
+      `Context: the assistant answers questions from one database, "${activeDb().name}".`,
       ctx ? `Conversation so far:\n${ctx}` : 'There is no earlier conversation.',
       `Draft to rewrite:\n${draft}`,
     ].filter(Boolean).join('\n\n');
@@ -1066,17 +915,23 @@ $('input').addEventListener('input', e => {
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && abort && !document.querySelector('dialog[open]')) abort.abort(); });
 $('newChat').onclick = () => newChat();
 $('newQuick').onclick = newQuick;
-$('newProject').onclick = openWizard;
 $('menuBtn').onclick = () => document.body.classList.toggle('nav-open');
 $('model').onchange = e => { localStorage.setItem('model', e.target.value); prewarm(); };
-$('status').onclick = checkConnection;
+$('status').onclick = () => {
+  if (HOSTED && !connected) {
+    const v = prompt('Ollama address on this computer. Start Ollama with OLLAMA_ORIGINS set to this site (see the README).', ollamaBase());
+    if (v && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/?$/.test(v.trim())) localStorage.setItem('ollamaUrl', v.trim().replace(/\/$/, ''));
+    else if (v) alert('Use an http://localhost address.');
+  }
+  checkConnection();
+};
 
 /* ---------- start ---------- */
 (async () => {
-  [saved, projects, customClients, customDatabases] = await Promise.all([loadStore('/chats'), loadStore('/projects'), loadStore('/clients'), loadStore('/databases')]);
-  projects.forEach(p => { if (!p.dbIds) { p.dbIds = p.dbId ? [p.dbId] : []; delete p.dbId; } });
+  saved = (await loadStore('/chats')).map(({ projectId, ...chat }) => chat);   // chats from the old project layout become ordinary chats
+  customDatabases = await loadStore('/databases');
+  saved.forEach(c => { if (!databases().some(d => d.id === c.dbId)) c.dbId = BUILTIN.id; });
   await checkConnection();
-  saved = saved.filter(c => !c.projectId || projects.some(p => p.id === c.projectId));
   newChat();
   setInterval(() => { if (!abort) checkConnection(); }, 20000);
 })();

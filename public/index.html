@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <title>Capgemini | Local AI Chat</title>
+  <title>Capgemini | Ask about Disney characters</title>
   <link rel="stylesheet" href="/styles.css">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230070ad'/%3E%3Crect y='27' width='32' height='5' fill='%2312abdb'/%3E%3Ctext x='16' y='22' font-size='18' font-family='Arial' font-weight='700' fill='white' text-anchor='middle'%3EC%3C/text%3E%3C/svg%3E">
 </head>
@@ -14,27 +14,19 @@
       <div class="brand-mark" aria-hidden="true">C</div>
       <div>
         <div class="brand-name">Capgemini</div>
-        <div class="brand-sub">Local AI Chat</div>
+        <div class="brand-sub">Disney Characters Q&amp;A</div>
       </div>
     </div>
 
-    <button class="btn btn-primary" id="newProject" type="button">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 11v4M10 13h4"/></svg>New project
+    <button class="btn btn-primary" id="newChat" type="button">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>New chat
     </button>
-    <div class="btn-row">
-      <button class="btn" id="newChat" type="button">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>New chat
-      </button>
-      <button class="btn btn-temp" id="newQuick" type="button" title="A chat that is never saved">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>Quick Chat
-      </button>
-    </div>
+    <button class="btn btn-temp" id="newQuick" type="button" title="A chat that is never saved">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>New Quick Chat
+    </button>
 
     <div class="sidebar-scroll">
-      <div class="section-label">Projects</div>
-      <div id="projectList"></div>
-
-      <div class="section-label">Chats</div>
+      <div class="section-label">Saved chats</div>
       <div class="list" id="chatList" role="list"></div>
 
       <div class="section-label temp">Quick Chats</div>
@@ -63,14 +55,17 @@
       </span>
       <select class="model" id="model" aria-label="Model"></select>
     </header>
-    <div class="context-bar" id="contextBar" hidden>
+    <div class="context-bar" id="contextBar">
       <svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/></svg>
-      <strong id="contextClient"></strong>
-      <span class="chips" id="contextChips"></span>
-      <span class="rag" id="ragBar" hidden><span id="ragText"></span><button class="btn btn-ghost" id="ragBtn" type="button"></button></span>
-      <span class="sample-tag" id="sampleTag">Sample data</span>
-      <button class="btn btn-ghost" id="viewData" type="button">View data</button>
-      <button class="btn btn-ghost" id="addDb" type="button">Add database</button>
+      <span class="db-label">Database</span>
+      <strong id="dbName"></strong>
+      <select class="db-select" id="dbSelect" aria-label="Database" hidden></select>
+      <span class="sample-tag" id="dbTag"></span>
+      <span class="db-meta" id="dbMeta"></span>
+      <span class="rag" id="ragBar"><span id="ragText"></span><button class="btn btn-ghost" id="ragBtn" type="button"></button></span>
+      <button class="btn btn-ghost" id="viewData" type="button">Browse data</button>
+      <button class="btn btn-ghost" id="addDbBtn" type="button">Add database</button>
+      <button class="btn btn-ghost" id="removeDb" type="button" hidden>Remove</button>
     </div>
 
     <div class="messages" id="msgs" aria-live="polite"></div>
@@ -96,7 +91,7 @@
           <div class="suggestion-text" id="suggestionText" aria-live="polite"></div>
         </div>
         <div class="composer-row">
-          <textarea id="input" rows="1" placeholder="Send a message" aria-label="Message"></textarea>
+          <textarea id="input" rows="1" placeholder="Ask about a Disney character, film, show or game" aria-label="Message"></textarea>
           <button class="btn btn-primary send" id="send" type="submit">Send</button>
         </div>
       </div>
@@ -104,22 +99,28 @@
     </form>
   </main>
 
-  <dialog class="dialog" id="projectDialog" aria-labelledby="pdTitle">
+  <dialog class="dialog" id="addDbDialog" aria-labelledby="adTitle">
     <div class="dialog-head">
       <div>
-        <h2 id="pdTitle">New project</h2>
-        <div class="steps" id="pdSteps"></div>
+        <h2 id="adTitle">Add a database</h2>
+        <div class="dialog-sub">Paste a link to a JSON API, a JSON file or a CSV file.</div>
       </div>
-      <button class="btn btn-ghost" id="pdClose" type="button" aria-label="Close">
+      <button class="btn btn-ghost" id="adClose" type="button" aria-label="Close">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
       </button>
     </div>
-    <div class="dialog-body" id="pdBody"></div>
+    <div class="dialog-body">
+      <div class="field"><label for="adUrl">Link</label><input id="adUrl" type="url" placeholder="https://api.example.com/items" autocomplete="off" spellcheck="false"></div>
+      <div class="field-help">The link must be https (or localhost) and allow requests from this page. Do not include keys, tokens or passwords: the link is stored in this browser and in data/databases.json.</div>
+      <div class="field"><label for="adName">Name (optional)</label><input id="adName" type="text" maxlength="60" placeholder="Shown in the database selector"></div>
+      <div class="field"><label for="adDesc">Description (optional)</label><input id="adDesc" type="text" maxlength="160" placeholder="What does this database contain?"></div>
+      <div id="adResult"></div>
+      <div id="adError" class="form-error" role="alert"></div>
+    </div>
     <div class="dialog-foot">
-      <button class="btn" id="pdBack" type="button">Back</button>
       <span class="spacer"></span>
-      <button class="btn" id="pdCancel" type="button">Cancel</button>
-      <button class="btn btn-primary" id="pdNext" type="button">Next</button>
+      <button class="btn" id="adCancel" type="button">Cancel</button>
+      <button class="btn btn-primary" id="adNext" type="button">Check link</button>
     </div>
   </dialog>
 
@@ -136,7 +137,8 @@
     <div class="dialog-body" id="ddBody"></div>
   </dialog>
 
-  <script src="/sample-data.js"></script>
+  <script src="/database.js"></script>
+  <script src="/rag-core.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>
