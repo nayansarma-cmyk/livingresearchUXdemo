@@ -25,7 +25,7 @@ const MIME = {
   '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.ico': 'image/x-icon',
 };
 const SECURITY_HEADERS = {
-  'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+  'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self' https://api.disneyapi.dev; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'no-referrer',
@@ -108,6 +108,7 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname === '/api/tags' && req.method === 'GET') return proxy(req, res, '/api/tags', 0);
     if (pathname === '/api/chat' && req.method === 'POST') return proxy(req, res, '/api/chat', MAX_CHAT_REQ_BYTES);
+    if (pathname === '/api/embed' && req.method === 'POST') return proxy(req, res, '/api/embed', MAX_CHAT_REQ_BYTES);
     if (pathname === '/api/generate' && req.method === 'POST') return proxy(req, res, '/api/generate', MAX_CHAT_REQ_BYTES);
 
     if (STORES[pathname]) {

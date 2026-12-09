@@ -40,12 +40,17 @@ window.SAMPLE = (() => {
 
   const T = (name, columns, rows) => ({ name, columns, rows });
   const clients = [
+    { id: 'disney-api', name: 'Disney API (public dataset)', industry: 'Media & Entertainment', lastActive: 'live data source', live: true },
     { id: 'alder', name: 'Alder & Finch Retail', industry: 'Retail', lastActive: '2 days ago' },
     { id: 'meridian', name: 'Meridian Health Group', industry: 'Healthcare', lastActive: '4 days ago' },
     { id: 'cobalt', name: 'Cobalt Logistics', industry: 'Transport & Logistics', lastActive: '1 week ago' },
     { id: 'harbor', name: 'Harbor Point Bank', industry: 'Financial Services', lastActive: '2 weeks ago' },
   ];
   const databases = [
+    { id: 'disney-characters', clientId: 'disney-api', name: 'Disney Characters', engine: 'REST API (live)', refreshed: iso(0), live: { base: 'https://api.disneyapi.dev/character' },
+      description: 'Live database of Disney characters with their films, TV shows, video games, park attractions, allies and enemies. Indexed from api.disneyapi.dev and searched with embeddings (retrieval-augmented generation).',
+      tables: [],
+      starters: [{ title: 'Frozen characters', prompt: 'Which characters appear in Frozen, and what other films or shows are they in?' }, { title: 'Gravity Falls', prompt: 'List characters from the TV show Gravity Falls and name their allies.' }, { title: 'Mickey Mouse', prompt: 'Tell me about Mickey Mouse: films, TV shows, video games and allies.' }, { title: 'Database size', prompt: 'How many characters are in this database, and which fields does each record have?' }] },
     { id: 'alder-sales', clientId: 'alder', name: 'Sales & Inventory', engine: 'PostgreSQL', refreshed: iso(0),
       description: 'Order history and warehouse stock levels by region and category.',
       tables: [T('orders', ['order_id', 'order_date', 'region', 'category', 'units', 'revenue_gbp'], orders), T('stock_levels', ['sku', 'category', 'warehouse', 'on_hand', 'reorder_point'], stock)],
